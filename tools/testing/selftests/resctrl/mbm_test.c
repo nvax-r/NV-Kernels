@@ -87,13 +87,17 @@ static int mbm_init(const struct resctrl_test *test,
 		    const struct user_params *uparams,
 		    const struct resctrl_val_param *param, int domain_id)
 {
+	const char *mbm_event = "mbm_local_bytes";
 	int ret;
 
 	ret = initialize_read_mem_bw_ref();
 	if (ret)
 		return ret;
 
-	initialize_mem_bw_resctrl(param, domain_id, "mbm_local_bytes");
+	if (!resctrl_mon_feature_exists("L3_MON", mbm_event))
+		mbm_event = "mbm_total_bytes";
+
+	initialize_mem_bw_resctrl(param, domain_id, mbm_event);
 
 	return 0;
 }
@@ -171,8 +175,8 @@ static int mbm_run_test(const struct resctrl_test *test, const struct user_param
 
 static bool mbm_feature_check(const struct resctrl_test *test)
 {
-	return resctrl_mon_feature_exists("L3_MON", "mbm_total_bytes") &&
-	       resctrl_mon_feature_exists("L3_MON", "mbm_local_bytes") &&
+	return (resctrl_mon_feature_exists("L3_MON", "mbm_total_bytes") ||
+		resctrl_mon_feature_exists("L3_MON", "mbm_local_bytes")) &&
 	       mem_bw_ref_pmu_exists();
 }
 
