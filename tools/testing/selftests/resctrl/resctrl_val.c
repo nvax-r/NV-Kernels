@@ -13,8 +13,8 @@
 #define DYN_PMU_PATH		"/sys/bus/event_source/devices"
 #define MAX_TOKENS		5
 
-#define CON_MBM_LOCAL_BYTES_PATH		\
-	"%s/%s/mon_data/mon_L3_%02d/mbm_local_bytes"
+#define CON_MBM_BYTES_PATH		\
+	"%s/%s/mon_data/mon_L3_%02d/%s"
 
 struct membw_read_format {
 	__u64 value;         /* The value of the event */
@@ -58,7 +58,7 @@ struct mem_bw_counter {
 	int fd;
 };
 
-static char mbm_total_path[1024];
+static char mbm_path[1024];
 static LIST_HEAD(mem_bw_counters);
 static const struct mem_bw_pmu *mem_bw_pmu;
 static const struct resctrl_test *current_test;
@@ -434,19 +434,20 @@ static int get_read_mem_bw_ref(float *bw_ref)
 }
 
 /*
- * initialize_mem_bw_resctrl:	Appropriately populate "mbm_total_path"
+ * initialize_mem_bw_resctrl:	Populate the path for the selected MBM event
  * @param:	Parameters passed to resctrl_val()
  * @domain_id:	Domain ID (cache ID; for MB, L3 cache ID)
+ * @mbm_event:	Name of the MBM event file
  */
 void initialize_mem_bw_resctrl(const struct resctrl_val_param *param,
-			       int domain_id)
+			       int domain_id, const char *mbm_event)
 {
-	sprintf(mbm_total_path, CON_MBM_LOCAL_BYTES_PATH, RESCTRL_PATH,
-		param->ctrlgrp, domain_id);
+	sprintf(mbm_path, CON_MBM_BYTES_PATH, RESCTRL_PATH,
+		param->ctrlgrp, domain_id, mbm_event);
 }
 
 /*
- * Open file to read MBM local bytes from resctrl FS
+ * Open file to read MBM bytes from resctrl FS
  */
 static FILE *open_mem_bw_resctrl(const char *mbm_bw_file)
 {
@@ -454,18 +455,18 @@ static FILE *open_mem_bw_resctrl(const char *mbm_bw_file)
 
 	fp = fopen(mbm_bw_file, "r");
 	if (!fp)
-		ksft_perror("Failed to open total memory bandwidth file");
+		ksft_perror("Failed to open memory bandwidth file");
 
 	return fp;
 }
 
 /*
- * Get MBM Local bytes as reported by resctrl FS
+ * Get MBM bytes as reported by resctrl FS
  */
-static int get_mem_bw_resctrl(FILE *fp, unsigned long *mbm_total)
+static int get_mem_bw_resctrl(FILE *fp, unsigned long *mbm_bytes)
 {
-	if (fscanf(fp, "%lu\n", mbm_total) <= 0) {
-		ksft_perror("Could not get MBM local bytes");
+	if (fscanf(fp, "%lu\n", mbm_bytes) <= 0) {
+		ksft_perror("Could not get MBM bytes");
 		return -1;
 	}
 	return 0;
@@ -587,7 +588,7 @@ int measure_read_mem_bw(const struct user_params *uparams,
 	float bw_imc;
 	int ret;
 
-	mem_bw_fp = open_mem_bw_resctrl(mbm_total_path);
+	mem_bw_fp = open_mem_bw_resctrl(mbm_path);
 	if (!mem_bw_fp)
 		return -1;
 

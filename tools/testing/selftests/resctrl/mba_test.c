@@ -27,7 +27,7 @@ static int mba_init(const struct resctrl_test *test,
 	if (ret)
 		return ret;
 
-	initialize_mem_bw_resctrl(param, domain_id);
+	initialize_mem_bw_resctrl(param, domain_id, "mbm_local_bytes");
 
 	return 0;
 }

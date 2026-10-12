@@ -189,7 +189,7 @@ void cleanup_read_mem_bw_ref(void);
 int measure_read_mem_bw(const struct user_params *uparams,
 			struct resctrl_val_param *param, pid_t bm_pid);
 void initialize_mem_bw_resctrl(const struct resctrl_val_param *param,
-			       int domain_id);
+			       int domain_id, const char *mbm_event);
 int resctrl_val(const struct resctrl_test *test,
 		const struct user_params *uparams,
 		struct resctrl_val_param *param);
