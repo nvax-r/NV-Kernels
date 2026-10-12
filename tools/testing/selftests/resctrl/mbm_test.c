@@ -106,19 +106,13 @@ static int mbm_setup(const struct resctrl_test *test,
 		     const struct user_params *uparams,
 		     struct resctrl_val_param *p)
 {
-	int ret = 0;
-
 	/* Run NUM_OF_RUNS times */
 	if (p->num_of_runs >= NUM_OF_RUNS)
 		return END_OF_TESTS;
 
-	/* Set up shemata with 100% allocation on the first run. */
-	if (p->num_of_runs == 0 && resctrl_resource_exists("MB"))
-		ret = write_schemata(p->ctrlgrp, "100", uparams->cpu, test->resource);
-
 	p->num_of_runs++;
 
-	return ret;
+	return 0;
 }
 
 static int mbm_measure(const struct user_params *uparams,
