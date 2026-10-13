@@ -89,7 +89,7 @@ static int mbm_init(const struct resctrl_test *test,
 {
 	int ret;
 
-	ret = initialize_read_mem_bw_imc();
+	ret = initialize_read_mem_bw_ref();
 	if (ret)
 		return ret;
 
@@ -125,7 +125,7 @@ static int mbm_measure(const struct user_params *uparams,
 
 static void mbm_test_cleanup(void)
 {
-	cleanup_read_mem_bw_imc();
+	cleanup_read_mem_bw_ref();
 	remove(RESULT_FILE_NAME);
 }
 
@@ -172,7 +172,8 @@ static int mbm_run_test(const struct resctrl_test *test, const struct user_param
 static bool mbm_feature_check(const struct resctrl_test *test)
 {
 	return resctrl_mon_feature_exists("L3_MON", "mbm_total_bytes") &&
-	       resctrl_mon_feature_exists("L3_MON", "mbm_local_bytes");
+	       resctrl_mon_feature_exists("L3_MON", "mbm_local_bytes") &&
+	       mem_bw_ref_pmu_exists();
 }
 
 struct resctrl_test mbm_test = {

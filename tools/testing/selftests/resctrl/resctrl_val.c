@@ -10,10 +10,7 @@
  */
 #include "resctrl.h"
 
-#define UNCORE_IMC		"uncore_imc"
-#define READ_FILE_NAME		"cas_count_read"
 #define DYN_PMU_PATH		"/sys/bus/event_source/devices"
-#define SCALE			0.00006103515625
 #define MAX_TOKENS		5
 
 #define CON_MBM_LOCAL_BYTES_PATH		\
@@ -26,7 +23,33 @@ struct membw_read_format {
 	__u64 id;            /* if PERF_FORMAT_ID */
 };
 
-struct imc_counter_config {
+/*
+ * struct mem_bw_pmu - perf PMU usable as reference for memory read bandwidth
+ * @name:		Name of the PMU under DYN_PMU_PATH without the trailing
+ *			instance number, for example "uncore_imc_" matches the
+ *			"uncore_imc_<n>" instances.
+ * @event:		Name of the memory read event in the "events" directory
+ *			of each instance. The event file is expected to contain
+ *			"event=" and optionally "umask=" terms.
+ * @bytes_per_count:	Number of bytes transferred per increment of @event.
+ */
+struct mem_bw_pmu {
+	const char *name;
+	const char *event;
+	unsigned int bytes_per_count;
+};
+
+/*
+ * PMUs that can provide a memory read bandwidth reference against which the
+ * bandwidth reported by resctrl is validated, in order of preference. The
+ * first PMU with at least one instance present in DYN_PMU_PATH is used.
+ */
+static const struct mem_bw_pmu mem_bw_pmus[] = {
+	/* Intel integrated memory controller, one CAS read per 64 byte line. */
+	{ "uncore_imc_", "cas_count_read", 64 },
+};
+
+struct mem_bw_counter {
 	struct list_head entry;
 	__u32 type;
 	__u64 event;
@@ -36,45 +59,46 @@ struct imc_counter_config {
 };
 
 static char mbm_total_path[1024];
-LIST_HEAD(imc_counters_list);
+static LIST_HEAD(mem_bw_counters);
+static const struct mem_bw_pmu *mem_bw_pmu;
 static const struct resctrl_test *current_test;
 
-static void read_mem_bw_initialize_perf_event_attr(struct imc_counter_config *imc_counter)
+static void read_mem_bw_initialize_perf_event_attr(struct mem_bw_counter *counter)
 {
-	memset(&imc_counter->pe, 0, sizeof(struct perf_event_attr));
-	imc_counter->pe.type = imc_counter->type;
-	imc_counter->pe.size = sizeof(struct perf_event_attr);
-	imc_counter->pe.disabled = 1;
-	imc_counter->pe.inherit = 1;
-	imc_counter->pe.exclude_guest = 0;
-	imc_counter->pe.config = imc_counter->umask << 8 | imc_counter->event;
-	imc_counter->pe.sample_type = PERF_SAMPLE_IDENTIFIER;
-	imc_counter->pe.read_format =
+	memset(&counter->pe, 0, sizeof(struct perf_event_attr));
+	counter->pe.type = counter->type;
+	counter->pe.size = sizeof(struct perf_event_attr);
+	counter->pe.disabled = 1;
+	counter->pe.inherit = 1;
+	counter->pe.exclude_guest = 0;
+	counter->pe.config = counter->umask << 8 | counter->event;
+	counter->pe.sample_type = PERF_SAMPLE_IDENTIFIER;
+	counter->pe.read_format =
 		PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
 }
 
-static void read_mem_bw_ioctl_perf_event_ioc_reset_enable(struct imc_counter_config *imc_counter)
+static void read_mem_bw_ioctl_perf_event_ioc_reset_enable(struct mem_bw_counter *counter)
 {
-	ioctl(imc_counter->fd, PERF_EVENT_IOC_RESET, 0);
-	ioctl(imc_counter->fd, PERF_EVENT_IOC_ENABLE, 0);
+	ioctl(counter->fd, PERF_EVENT_IOC_RESET, 0);
+	ioctl(counter->fd, PERF_EVENT_IOC_ENABLE, 0);
 }
 
-static void read_mem_bw_ioctl_perf_event_ioc_disable(struct imc_counter_config *imc_counter)
+static void read_mem_bw_ioctl_perf_event_ioc_disable(struct mem_bw_counter *counter)
 {
-	ioctl(imc_counter->fd, PERF_EVENT_IOC_DISABLE, 0);
+	ioctl(counter->fd, PERF_EVENT_IOC_DISABLE, 0);
 }
 
 /*
  * get_read_event_and_umask:	Parse config into event and umask
- * @cas_count_cfg:	Config
- * @imc_counter:	iMC counter config
+ * @event_cfg:	Contents of the event file ("event=0x4,umask=0x3")
+ * @counter:	Memory bandwidth counter to fill in
  */
-static void get_read_event_and_umask(char *cas_count_cfg, struct imc_counter_config *imc_counter)
+static void get_read_event_and_umask(char *event_cfg, struct mem_bw_counter *counter)
 {
 	char *token[MAX_TOKENS];
 	int i = 0;
 
-	token[0] = strtok(cas_count_cfg, "=,");
+	token[0] = strtok(event_cfg, "=,");
 
 	for (i = 1; i < MAX_TOKENS; i++)
 		token[i] = strtok(NULL, "=,");
@@ -83,20 +107,20 @@ static void get_read_event_and_umask(char *cas_count_cfg, struct imc_counter_con
 		if (!token[i])
 			break;
 		if (strcmp(token[i], "event") == 0)
-			imc_counter->event = strtol(token[i + 1], NULL, 16);
+			counter->event = strtol(token[i + 1], NULL, 16);
 		if (strcmp(token[i], "umask") == 0)
-			imc_counter->umask = strtol(token[i + 1], NULL, 16);
+			counter->umask = strtol(token[i + 1], NULL, 16);
 	}
 }
 
-static int open_perf_read_event(int cpu_no, struct imc_counter_config *imc_counter)
+static int open_perf_read_event(int cpu_no, struct mem_bw_counter *counter)
 {
-	imc_counter->fd = perf_event_open(&imc_counter->pe, -1, cpu_no, -1,
-					  PERF_FLAG_FD_CLOEXEC);
+	counter->fd = perf_event_open(&counter->pe, -1, cpu_no, -1,
+				      PERF_FLAG_FD_CLOEXEC);
 
-	if (imc_counter->fd == -1) {
+	if (counter->fd == -1) {
 		fprintf(stderr, "Error opening leader %llx\n",
-			imc_counter->pe.config);
+			counter->pe.config);
 
 		return -1;
 	}
@@ -104,239 +128,238 @@ static int open_perf_read_event(int cpu_no, struct imc_counter_config *imc_count
 	return 0;
 }
 
-static int parse_imc_read_bw_events(char *imc_dir, unsigned int type)
+/*
+ * mem_bw_pmu_instance - Check if a PMU directory is an instance of @pmu
+ * @pmu:	Reference PMU description
+ * @name:	Name of a directory in DYN_PMU_PATH
+ *
+ * Instances are named "<pmu->name><n>". Directories that only share the
+ * prefix, such as "uncore_imc_free_running", are not instances.
+ *
+ * Return: True if @name is an instance of @pmu, else false.
+ */
+static bool mem_bw_pmu_instance(const struct mem_bw_pmu *pmu, const char *name)
 {
-	char imc_events_dir[PATH_MAX], imc_counter_cfg[PATH_MAX];
-	struct imc_counter_config *imc_counter;
-	bool found_event = false;
-	char cas_count_cfg[1024];
-	struct dirent *ep;
-	int path_len;
-	int ret = -1;
-	int num_cfg;
-	FILE *fp;
-	DIR *dp;
+	size_t len = strlen(pmu->name);
 
-	path_len = snprintf(imc_events_dir, sizeof(imc_events_dir), "%sevents",
-			    imc_dir);
-	if (path_len >= sizeof(imc_events_dir)) {
-		ksft_print_msg("Unable to create path to %sevents\n", imc_dir);
-		goto out;
-	}
-
-	dp = opendir(imc_events_dir);
-	if (!dp) {
-		ksft_perror("Unable to open PMU events directory");
-		goto out;
-	}
-
-	while ((ep = readdir(dp))) {
-		/*
-		 * Parse all event files with READ_FILE_NAME prefix that
-		 * contain the event number and umask. Skip files containing
-		 * "." that contain unused properties of event.
-		 */
-		if (!strstr(ep->d_name, READ_FILE_NAME) ||
-		    strchr(ep->d_name, '.'))
-			continue;
-
-		path_len = snprintf(imc_counter_cfg, sizeof(imc_counter_cfg),
-				    "%s/%s", imc_events_dir, ep->d_name);
-		if (path_len >= sizeof(imc_counter_cfg)) {
-			ksft_print_msg("Unable to create path to %s/%s\n",
-				       imc_events_dir, ep->d_name);
-			goto out_close;
-		}
-		fp = fopen(imc_counter_cfg, "r");
-		if (!fp) {
-			ksft_perror("Failed to open iMC config file");
-			goto out_close;
-		}
-		num_cfg = fscanf(fp, "%1023s", cas_count_cfg);
-		fclose(fp);
-		if (num_cfg <= 0) {
-			ksft_perror("Could not get iMC cas count read");
-			goto out_close;
-		}
-		imc_counter = calloc(1, sizeof(*imc_counter));
-		if (!imc_counter) {
-			ksft_perror("Unable to allocate memory for iMC counters");
-			goto out_close;
-		}
-
-		imc_counter->type = type;
-		get_read_event_and_umask(cas_count_cfg, imc_counter);
-		list_add(&imc_counter->entry, &imc_counters_list);
-		found_event = true;
-	}
-	if (!found_event) {
-		ksft_print_msg("Unable to find events in %s\n", imc_events_dir);
-		goto out_close;
-	}
-	ret = 0;
-out_close:
-	closedir(dp);
-out:
-	if (ret)
-		cleanup_read_mem_bw_imc();
-
-	return ret;
+	return !strncmp(name, pmu->name, len) && isdigit(name[len]);
 }
 
-/* Get type and config of an iMC counter's read event. */
-static int read_from_imc_dir(char *imc_dir)
+/*
+ * add_mem_bw_counter - Create a counter for the read event of a PMU instance
+ * @pmu_dir:	Directory of the PMU instance in DYN_PMU_PATH
+ *
+ * Read the perf type of the PMU instance and the config of its memory read
+ * event and add a counter to mem_bw_counters.
+ *
+ * Return: 0 on success, < 0 on failure.
+ */
+static int add_mem_bw_counter(const char *pmu_dir)
 {
-	char imc_counter_type[PATH_MAX];
+	struct mem_bw_counter *counter;
+	char path[PATH_MAX];
+	char event_cfg[1024];
 	unsigned int type;
 	int path_len;
 	FILE *fp;
 	int ret;
 
-	/* Get type of iMC counter */
-	path_len = snprintf(imc_counter_type, sizeof(imc_counter_type),
-			    "%s%s", imc_dir, "type");
-	if (path_len >= sizeof(imc_counter_type)) {
-		ksft_print_msg("Unable to create path to %s%s\n",
-			       imc_dir, "type");
+	path_len = snprintf(path, sizeof(path), "%s/type", pmu_dir);
+	if (path_len >= sizeof(path)) {
+		ksft_print_msg("Unable to create path to %s/type\n", pmu_dir);
 		return -1;
 	}
-	fp = fopen(imc_counter_type, "r");
+	fp = fopen(path, "r");
 	if (!fp) {
-		ksft_perror("Failed to open iMC counter type file");
-
+		ksft_perror("Failed to open PMU type file");
 		return -1;
 	}
 	ret = fscanf(fp, "%u", &type);
 	fclose(fp);
 	if (ret <= 0) {
-		ksft_perror("Could not get iMC type");
+		ksft_perror("Could not get PMU type");
 		return -1;
 	}
-	ret = parse_imc_read_bw_events(imc_dir, type);
-	if (ret) {
-		ksft_print_msg("Unable to parse bandwidth event and umask\n");
-		return ret;
+
+	path_len = snprintf(path, sizeof(path), "%s/events/%s", pmu_dir,
+			    mem_bw_pmu->event);
+	if (path_len >= sizeof(path)) {
+		ksft_print_msg("Unable to create path to %s/events/%s\n",
+			       pmu_dir, mem_bw_pmu->event);
+		return -1;
 	}
+	fp = fopen(path, "r");
+	if (!fp) {
+		ksft_perror("Failed to open PMU event file");
+		return -1;
+	}
+	ret = fscanf(fp, "%1023s", event_cfg);
+	fclose(fp);
+	if (ret <= 0) {
+		ksft_perror("Could not get PMU event config");
+		return -1;
+	}
+
+	counter = calloc(1, sizeof(*counter));
+	if (!counter) {
+		ksft_perror("Unable to allocate memory bandwidth counter");
+		return -1;
+	}
+
+	counter->type = type;
+	get_read_event_and_umask(event_cfg, counter);
+	list_add(&counter->entry, &mem_bw_counters);
 
 	return 0;
 }
 
 /*
- * Discover the properties of the available iMC (Integrated Memory Controller)
- * counters in support of needed performance measurement via perf. For each iMC
- * counter get it's type and config. Also obtain each counter's event and umask
- * for the memory read events that will be measured.
+ * enumerate_mem_bw_counters - Discover the reference PMU and its instances
  *
- * Enumerate all these details into a linked list of structures.
+ * Select the first PMU in mem_bw_pmus[] that has an instance present in
+ * DYN_PMU_PATH and create a counter for the memory read event of each of
+ * its instances.
  *
- * Return: >= 0 on success. < 0 on failure.
+ * Return: 0 on success, < 0 on failure or if no reference PMU is present.
  */
-static int enumerate_imcs(void)
+static int enumerate_mem_bw_counters(void)
 {
-	char imc_dir[512], *temp;
+	char pmu_dir[PATH_MAX];
 	struct dirent *ep;
+	int path_len;
 	int ret;
 	DIR *dp;
+	int i;
 
-	dp = opendir(DYN_PMU_PATH);
-	if (dp) {
+	for (i = 0; i < ARRAY_SIZE(mem_bw_pmus); i++) {
+		mem_bw_pmu = &mem_bw_pmus[i];
+
+		dp = opendir(DYN_PMU_PATH);
+		if (!dp) {
+			ksft_perror("Unable to open PMU directory");
+			goto err;
+		}
+
 		while ((ep = readdir(dp))) {
-			temp = strstr(ep->d_name, UNCORE_IMC);
-			if (!temp)
+			if (!mem_bw_pmu_instance(mem_bw_pmu, ep->d_name))
 				continue;
 
-			/*
-			 * imc counters are named as "uncore_imc_<n>", hence
-			 * increment the pointer to point to <n>. Note that
-			 * sizeof(UNCORE_IMC) would count for null character as
-			 * well and hence the last underscore character in
-			 * uncore_imc'_' need not be counted.
-			 */
-			temp = temp + sizeof(UNCORE_IMC);
+			path_len = snprintf(pmu_dir, sizeof(pmu_dir), "%s/%s",
+					    DYN_PMU_PATH, ep->d_name);
+			if (path_len >= sizeof(pmu_dir)) {
+				ksft_print_msg("Unable to create path to %s/%s\n",
+					       DYN_PMU_PATH, ep->d_name);
+				closedir(dp);
+				goto err;
+			}
 
-			/*
-			 * Some directories under "DYN_PMU_PATH" could have
-			 * names like "uncore_imc_free_running", hence, check if
-			 * first character is a numerical digit or not.
-			 */
-			if (temp[0] >= '0' && temp[0] <= '9') {
-				sprintf(imc_dir, "%s/%s/", DYN_PMU_PATH,
-					ep->d_name);
-				ret = read_from_imc_dir(imc_dir);
-				if (ret) {
-					closedir(dp);
-
-					return ret;
-				}
+			ret = add_mem_bw_counter(pmu_dir);
+			if (ret) {
+				closedir(dp);
+				goto err;
 			}
 		}
 		closedir(dp);
-		if (list_empty(&imc_counters_list)) {
-			ksft_print_msg("Unable to find iMC counters\n");
 
-			return -1;
-		}
-	} else {
-		ksft_perror("Unable to open PMU directory");
-
-		return -1;
+		if (!list_empty(&mem_bw_counters))
+			return 0;
 	}
 
-	return 0;
+	ksft_print_msg("Unable to find a reference memory bandwidth PMU\n");
+err:
+	cleanup_read_mem_bw_ref();
+	mem_bw_pmu = NULL;
+
+	return -1;
 }
 
-int initialize_read_mem_bw_imc(void)
+/*
+ * mem_bw_ref_pmu_exists - Check if a reference memory bandwidth PMU is present
+ *
+ * The MBM and MBA tests validate the memory bandwidth reported by resctrl
+ * against one of the PMUs in mem_bw_pmus[] and cannot run without one.
+ *
+ * Return: True if an instance of a reference PMU is present, else false.
+ */
+bool mem_bw_ref_pmu_exists(void)
 {
-	struct imc_counter_config *imc_counter;
+	bool found = false;
+	struct dirent *ep;
+	DIR *dp;
+	int i;
+
+	dp = opendir(DYN_PMU_PATH);
+	if (!dp)
+		return false;
+
+	while (!found && (ep = readdir(dp))) {
+		for (i = 0; i < ARRAY_SIZE(mem_bw_pmus); i++) {
+			if (mem_bw_pmu_instance(&mem_bw_pmus[i], ep->d_name)) {
+				found = true;
+				break;
+			}
+		}
+	}
+	closedir(dp);
+
+	if (!found)
+		ksft_print_msg("No reference memory bandwidth PMU found\n");
+
+	return found;
+}
+
+int initialize_read_mem_bw_ref(void)
+{
+	struct mem_bw_counter *counter;
 	int ret;
 
-	ret = enumerate_imcs();
+	ret = enumerate_mem_bw_counters();
 	if (ret < 0)
 		return ret;
 
-	/* Initialize perf_event_attr structures for all iMC's */
-	list_for_each_entry(imc_counter, &imc_counters_list, entry)
-		read_mem_bw_initialize_perf_event_attr(imc_counter);
+	/* Initialize perf_event_attr structures for all counters. */
+	list_for_each_entry(counter, &mem_bw_counters, entry)
+		read_mem_bw_initialize_perf_event_attr(counter);
 
 	return 0;
 }
 
-void cleanup_read_mem_bw_imc(void)
+void cleanup_read_mem_bw_ref(void)
 {
-	struct imc_counter_config *imc_counter, *tmp;
+	struct mem_bw_counter *counter, *tmp;
 
-	list_for_each_entry_safe(imc_counter, tmp, &imc_counters_list, entry) {
-		list_del(&imc_counter->entry);
-		free(imc_counter);
+	list_for_each_entry_safe(counter, tmp, &mem_bw_counters, entry) {
+		list_del(&counter->entry);
+		free(counter);
 	}
 }
 
-static void perf_close_imc_read_mem_bw(void)
+static void perf_close_ref_read_mem_bw(void)
 {
-	struct imc_counter_config *imc_counter;
+	struct mem_bw_counter *counter;
 
-	list_for_each_entry(imc_counter, &imc_counters_list, entry) {
-		if (imc_counter->fd != -1)
-			close(imc_counter->fd);
+	list_for_each_entry(counter, &mem_bw_counters, entry) {
+		if (counter->fd != -1)
+			close(counter->fd);
 	}
 }
 
 /*
- * perf_open_imc_read_mem_bw - Open perf fds for IMCs
+ * perf_open_ref_read_mem_bw - Open perf fds for the reference counters
  * @cpu_no: CPU number that the benchmark PID is bound to
  *
  * Return: = 0 on success. < 0 on failure.
  */
-static int perf_open_imc_read_mem_bw(int cpu_no)
+static int perf_open_ref_read_mem_bw(int cpu_no)
 {
-	struct imc_counter_config *imc_counter;
+	struct mem_bw_counter *counter;
 	int ret;
 
-	list_for_each_entry(imc_counter, &imc_counters_list, entry)
-		imc_counter->fd = -1;
+	list_for_each_entry(counter, &mem_bw_counters, entry)
+		counter->fd = -1;
 
-	list_for_each_entry(imc_counter, &imc_counters_list, entry) {
-		ret = open_perf_read_event(cpu_no, imc_counter);
+	list_for_each_entry(counter, &mem_bw_counters, entry) {
+		ret = open_perf_read_event(cpu_no, counter);
 		if (ret)
 			goto close_fds;
 	}
@@ -344,54 +367,54 @@ static int perf_open_imc_read_mem_bw(int cpu_no)
 	return 0;
 
 close_fds:
-	perf_close_imc_read_mem_bw();
+	perf_close_ref_read_mem_bw();
 	return -1;
 }
 
 /*
- * do_imc_read_mem_bw_test - Perform memory bandwidth test
+ * do_ref_read_mem_bw_test - Perform memory bandwidth test
  *
  * Runs memory bandwidth test over one second period. Also, handles starting
- * and stopping of the IMC perf counters around the test.
+ * and stopping of the reference perf counters around the test.
  */
-static void do_imc_read_mem_bw_test(void)
+static void do_ref_read_mem_bw_test(void)
 {
-	struct imc_counter_config *imc_counter;
+	struct mem_bw_counter *counter;
 
-	list_for_each_entry(imc_counter, &imc_counters_list, entry)
-		read_mem_bw_ioctl_perf_event_ioc_reset_enable(imc_counter);
+	list_for_each_entry(counter, &mem_bw_counters, entry)
+		read_mem_bw_ioctl_perf_event_ioc_reset_enable(counter);
 
 	sleep(1);
 
 	/* Stop counters after a second to get results. */
-	list_for_each_entry(imc_counter, &imc_counters_list, entry)
-		read_mem_bw_ioctl_perf_event_ioc_disable(imc_counter);
+	list_for_each_entry(counter, &mem_bw_counters, entry)
+		read_mem_bw_ioctl_perf_event_ioc_disable(counter);
 }
 
 /*
- * get_read_mem_bw_imc - Memory read bandwidth as reported by iMC counters
+ * get_read_mem_bw_ref - Memory read bandwidth as reported by the reference PMU
+ * @bw_ref:	Memory read bandwidth in MB
  *
  * Memory read bandwidth utilized by a process on a socket can be calculated
- * using iMC counters' read events. Perf events are used to read these
- * counters.
+ * using the memory read events of all instances of the reference PMU. Perf
+ * events are used to read these counters.
  *
  * Return: = 0 on success. < 0 on failure.
  */
-static int get_read_mem_bw_imc(float *bw_imc)
+static int get_read_mem_bw_ref(float *bw_ref)
 {
 	float reads = 0, of_mul_read = 1;
-	struct imc_counter_config *r;
+	struct mem_bw_counter *r;
 
 	/*
-	 * Log read event values from all iMC counters into
-	 * struct imc_counter_config.
+	 * Log read event values from all reference counters.
 	 * Take overflow into consideration before calculating total bandwidth.
 	 */
-	list_for_each_entry(r, &imc_counters_list, entry) {
+	list_for_each_entry(r, &mem_bw_counters, entry) {
 		struct membw_read_format measurement;
 
 		if (read(r->fd, &measurement, sizeof(measurement)) == -1) {
-			ksft_perror("Couldn't get read bandwidth through iMC");
+			ksft_perror("Couldn't get read bandwidth through reference PMU");
 			return -1;
 		}
 
@@ -402,10 +425,11 @@ static int get_read_mem_bw_imc(float *bw_imc)
 			of_mul_read = (float)r_time_enabled /
 					(float)r_time_running;
 
-		reads += measurement.value * of_mul_read * SCALE;
+		reads += (double)measurement.value * of_mul_read *
+			 mem_bw_pmu->bytes_per_count / MB;
 	}
 
-	*bw_imc = reads;
+	*bw_ref = reads;
 	return 0;
 }
 
@@ -549,10 +573,9 @@ static int print_results_bw(char *filename, pid_t bm_pid, float bw_imc,
  * @param:		Parameters passed to resctrl_val()
  * @bm_pid:		PID that runs the benchmark
  *
- * Measure memory bandwidth from resctrl and from another source which is
- * perf imc value or could be something else if perf imc event is not
- * available. Compare the two values to validate resctrl value. It takes
- * 1 sec to measure the data.
+ * Measure memory bandwidth from resctrl and from the reference PMU and
+ * compare the two values to validate the resctrl value. It takes 1 sec
+ * to measure the data.
  * resctrl does not distinguish between read and write operations so
  * its data includes all memory operations.
  */
@@ -568,35 +591,35 @@ int measure_read_mem_bw(const struct user_params *uparams,
 	if (!mem_bw_fp)
 		return -1;
 
-	ret = perf_open_imc_read_mem_bw(uparams->cpu);
+	ret = perf_open_ref_read_mem_bw(uparams->cpu);
 	if (ret < 0)
 		goto close_fp;
 
 	ret = get_mem_bw_resctrl(mem_bw_fp, &bw_resc_start);
 	if (ret < 0)
-		goto close_imc;
+		goto close_ref;
 
 	rewind(mem_bw_fp);
 
-	do_imc_read_mem_bw_test();
+	do_ref_read_mem_bw_test();
 
 	ret = get_mem_bw_resctrl(mem_bw_fp, &bw_resc_end);
 	if (ret < 0)
-		goto close_imc;
+		goto close_ref;
 
-	ret = get_read_mem_bw_imc(&bw_imc);
+	ret = get_read_mem_bw_ref(&bw_imc);
 	if (ret < 0)
-		goto close_imc;
+		goto close_ref;
 
-	perf_close_imc_read_mem_bw();
+	perf_close_ref_read_mem_bw();
 	fclose(mem_bw_fp);
 
 	bw_resc = (bw_resc_end - bw_resc_start) / MB;
 
 	return print_results_bw(param->filename, bm_pid, bw_imc, bw_resc);
 
-close_imc:
-	perf_close_imc_read_mem_bw();
+close_ref:
+	perf_close_ref_read_mem_bw();
 close_fp:
 	fclose(mem_bw_fp);
 	return ret;
