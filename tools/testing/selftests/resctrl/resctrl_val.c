@@ -47,6 +47,8 @@ struct mem_bw_pmu {
 static const struct mem_bw_pmu mem_bw_pmus[] = {
 	/* Intel integrated memory controller, one CAS read per 64 byte line. */
 	{ "uncore_imc_", "cas_count_read", 64 },
+	/* NVIDIA unified coherence fabric, counts bytes read. */
+	{ "nvidia_ucf_pmu_", "mem_bytes_rd", 1 },
 };
 
 struct mem_bw_counter {
