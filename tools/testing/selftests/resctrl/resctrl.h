@@ -30,6 +30,7 @@
 #define RESCTRL_PATH		"/sys/fs/resctrl"
 #define PHYS_ID_PATH		"/sys/devices/system/cpu/cpu"
 #define INFO_PATH		"/sys/fs/resctrl/info"
+#define NODE_PATH		"/sys/devices/system/node"
 
 /*
  * CPU vendor IDs
@@ -148,6 +149,19 @@ struct resctrl_val_param {
 	struct fill_buf_param	*fill_buf;
 };
 
+/* Upper bound on the NUMA node ids that struct node_set can hold. */
+#define MAX_NODES		4096
+
+/*
+ * node_set:	Set of NUMA node ids
+ * @has:	True at the index of every node id in the set
+ * @count:	Number of node ids in the set
+ */
+struct node_set {
+	bool		has[MAX_NODES];
+	unsigned int	count;
+};
+
 /*
  * Memory location that consumes values compiler must not optimize away.
  * Volatile ensures writes to this location cannot be optimized away by
@@ -201,6 +215,8 @@ int signal_handler_register(const struct resctrl_test *test);
 void signal_handler_unregister(void);
 unsigned int count_bits(unsigned long n);
 int snc_kernel_support(void);
+int get_cpuless_nodes(struct node_set *nodes);
+int get_numa_domain_ids(const char *path, const char *name, struct node_set *ids);
 
 void perf_event_attr_initialize(struct perf_event_attr *pea, __u64 config);
 int perf_open(struct perf_event_attr *pea, pid_t pid, int cpu_no);
@@ -234,6 +250,26 @@ static inline unsigned long cache_portion_size(unsigned long cache_size,
 		return cache_size;
 
 	return cache_size * count_bits(portion_mask) / bits;
+}
+
+/*
+ * node_set_add - Add a NUMA node id to a set
+ * @set:	Set to add the node id to
+ * @id:		NUMA node id
+ *
+ * Return: 0 on success, -ERANGE if the set cannot hold @id.
+ */
+static inline int node_set_add(struct node_set *set, unsigned long id)
+{
+	if (id >= MAX_NODES)
+		return -ERANGE;
+
+	if (!set->has[id]) {
+		set->has[id] = true;
+		set->count++;
+	}
+
+	return 0;
 }
 
 extern struct resctrl_test mbm_test;

@@ -999,3 +999,124 @@ int snc_kernel_support(void)
 
 	return 0;
 }
+
+/*
+ * get_cpuless_nodes - Find the NUMA nodes that have no CPUs
+ * @nodes:	Set to fill with the ids of the CPU-less nodes
+ *
+ * Return: 0 on success, < 0 on error.
+ */
+int get_cpuless_nodes(struct node_set *nodes)
+{
+	char path[PATH_MAX], cpulist[8];
+	struct dirent *ent;
+	unsigned int nid;
+	int ret = 0;
+	FILE *fp;
+	DIR *dir;
+	int end;
+
+	memset(nodes, 0, sizeof(*nodes));
+
+	/* Without NUMA support there are no nodes, so no CPU-less node. */
+	dir = opendir(NODE_PATH);
+	if (!dir)
+		return errno == ENOENT ? 0 : -errno;
+
+	while ((ent = readdir(dir))) {
+		end = 0;
+		if (sscanf(ent->d_name, "node%u%n", &nid, &end) != 1 ||
+		    ent->d_name[end] != '\0')
+			continue;
+
+		snprintf(path, sizeof(path), "%s/%s/cpulist", NODE_PATH, ent->d_name);
+		fp = fopen(path, "r");
+		if (!fp) {
+			ret = -errno;
+			break;
+		}
+
+		/* The cpulist of a CPU-less node is an empty line. */
+		if (!fgets(cpulist, sizeof(cpulist), fp) || cpulist[0] == '\n')
+			ret = node_set_add(nodes, nid);
+		fclose(fp);
+		if (ret)
+			break;
+	}
+
+	closedir(dir);
+
+	return ret;
+}
+
+/*
+ * get_numa_domain_ids - Collect the NUMA node ids that a resctrl file lists
+ *			 as domain ids
+ * @path:	File with lines of the form "<name>:<id>=<value>;<id>=<value>"
+ * @name:	Only parse the line with this name, NULL to parse all lines
+ * @ids:	Set to fill with the domain ids
+ *
+ * The domain ids of a NUMA node scoped resource are NUMA node ids. Read them
+ * from resctrl itself: a CPU-less node has no CPU to derive its domain from.
+ *
+ * Return: 0 on success, -ENOENT if the file does not exist or no line was
+ *	   parsed, < 0 on other errors.
+ */
+int get_numa_domain_ids(const char *path, const char *name, struct node_set *ids)
+{
+	char *line = NULL, *colon, *end, *p;
+	bool found = false;
+	unsigned long id;
+	size_t len = 0;
+	int ret = 0;
+	FILE *fp;
+
+	memset(ids, 0, sizeof(*ids));
+
+	fp = fopen(path, "r");
+	if (!fp)
+		return -errno;
+
+	while (getline(&line, &len, fp) != -1) {
+		/* Schema names are padded to a common width. */
+		p = line;
+		while (isspace((unsigned char)*p))
+			p++;
+
+		colon = strchr(p, ':');
+		if (!colon)
+			continue;
+		if (name && (strlen(name) != (size_t)(colon - p) ||
+			     strncmp(p, name, colon - p)))
+			continue;
+
+		found = true;
+		p = colon + 1;
+		while (*p && *p != '\n') {
+			errno = 0;
+			id = strtoul(p, &end, 10);
+			if (errno || end == p || *end != '=') {
+				ret = -EINVAL;
+				goto out;
+			}
+
+			ret = node_set_add(ids, id);
+			if (ret)
+				goto out;
+
+			p = strchr(end, ';');
+			if (!p)
+				break;
+			p++;
+		}
+	}
+
+out:
+	free(line);
+	fclose(fp);
+
+	if (ret)
+		return ret;
+
+	return found ? 0 : -ENOENT;
+}
