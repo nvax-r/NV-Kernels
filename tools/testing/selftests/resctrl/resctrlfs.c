@@ -1050,6 +1050,32 @@ int get_cpuless_nodes(struct node_set *nodes)
 }
 
 /*
+ * schema_line_vals - Find the values of a named line of a resctrl file
+ * @line:	Line of the form "<name>:<id>=<value>;<id>=<value>"
+ * @name:	Name to match, NULL to match any name
+ *
+ * Return: Pointer to the first "<id>=<value>" of @line, NULL if @line is not
+ *	   named @name.
+ */
+static char *schema_line_vals(char *line, const char *name)
+{
+	char *colon;
+
+	/* Schema names are padded to a common width. */
+	while (isspace((unsigned char)*line))
+		line++;
+
+	colon = strchr(line, ':');
+	if (!colon)
+		return NULL;
+	if (name && (strlen(name) != (size_t)(colon - line) ||
+		     strncmp(line, name, colon - line)))
+		return NULL;
+
+	return colon + 1;
+}
+
+/*
  * get_numa_domain_ids - Collect the NUMA node ids that a resctrl file lists
  *			 as domain ids
  * @path:	File with lines of the form "<name>:<id>=<value>;<id>=<value>"
@@ -1064,7 +1090,7 @@ int get_cpuless_nodes(struct node_set *nodes)
  */
 int get_numa_domain_ids(const char *path, const char *name, struct node_set *ids)
 {
-	char *line = NULL, *colon, *end, *p;
+	char *line = NULL, *end, *p;
 	bool found = false;
 	unsigned long id;
 	size_t len = 0;
@@ -1078,20 +1104,11 @@ int get_numa_domain_ids(const char *path, const char *name, struct node_set *ids
 		return -errno;
 
 	while (getline(&line, &len, fp) != -1) {
-		/* Schema names are padded to a common width. */
-		p = line;
-		while (isspace((unsigned char)*p))
-			p++;
-
-		colon = strchr(p, ':');
-		if (!colon)
-			continue;
-		if (name && (strlen(name) != (size_t)(colon - p) ||
-			     strncmp(p, name, colon - p)))
+		p = schema_line_vals(line, name);
+		if (!p)
 			continue;
 
 		found = true;
-		p = colon + 1;
 		while (*p && *p != '\n') {
 			errno = 0;
 			id = strtoul(p, &end, 10);
@@ -1119,4 +1136,67 @@ out:
 		return ret;
 
 	return found ? 0 : -ENOENT;
+}
+
+/*
+ * get_numa_domain_val - Read the value of one domain from a resctrl file
+ * @path:	File with lines of the form "<name>:<id>=<value>;<id>=<value>"
+ * @name:	Name of the line to read from
+ * @id:		Domain id
+ * @val:	Buffer to fill with the value of the domain
+ * @len:	Size of @val
+ *
+ * Return: 0 on success, -ENOENT if the file, the line or the domain does not
+ *	   exist, < 0 on other errors.
+ */
+int get_numa_domain_val(const char *path, const char *name, unsigned int id,
+			char *val, size_t len)
+{
+	char *line = NULL, *end, *p;
+	size_t n = 0, val_len;
+	unsigned long cur;
+	int ret = -ENOENT;
+	FILE *fp;
+
+	fp = fopen(path, "r");
+	if (!fp)
+		return -errno;
+
+	while (ret == -ENOENT && getline(&line, &n, fp) != -1) {
+		p = schema_line_vals(line, name);
+		if (!p)
+			continue;
+
+		while (*p && *p != '\n') {
+			errno = 0;
+			cur = strtoul(p, &end, 10);
+			if (errno || end == p || *end != '=') {
+				ret = -EINVAL;
+				break;
+			}
+
+			p = end + 1;
+			val_len = strcspn(p, ";\n");
+			if (cur == id) {
+				if (val_len >= len) {
+					ret = -ENOSPC;
+					break;
+				}
+
+				memcpy(val, p, val_len);
+				val[val_len] = '\0';
+				ret = 0;
+				break;
+			}
+
+			p += val_len;
+			if (*p == ';')
+				p++;
+		}
+	}
+
+	free(line);
+	fclose(fp);
+
+	return ret;
 }

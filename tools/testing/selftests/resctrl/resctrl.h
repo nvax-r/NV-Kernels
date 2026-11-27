@@ -217,6 +217,8 @@ unsigned int count_bits(unsigned long n);
 int snc_kernel_support(void);
 int get_cpuless_nodes(struct node_set *nodes);
 int get_numa_domain_ids(const char *path, const char *name, struct node_set *ids);
+int get_numa_domain_val(const char *path, const char *name, unsigned int id,
+			char *val, size_t len);
 
 void perf_event_attr_initialize(struct perf_event_attr *pea, __u64 config);
 int perf_open(struct perf_event_attr *pea, pid_t pid, int cpu_no);
@@ -279,5 +281,6 @@ extern struct resctrl_test l3_cat_test;
 extern struct resctrl_test l3_noncont_cat_test;
 extern struct resctrl_test l2_noncont_cat_test;
 extern struct resctrl_test cpuless_domain_test;
+extern struct resctrl_test cpuless_schemata_test;
 
 #endif /* RESCTRL_H */
