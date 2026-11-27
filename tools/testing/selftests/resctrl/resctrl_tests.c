@@ -23,6 +23,7 @@ static struct resctrl_test *resctrl_tests[] = {
 	&l2_noncont_cat_test,
 	&cpuless_domain_test,
 	&cpuless_schemata_test,
+	&cpuless_assign_test,
 };
 
 static unsigned int detect_vendor(void)

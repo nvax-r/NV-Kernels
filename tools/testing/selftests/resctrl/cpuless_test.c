@@ -21,6 +21,11 @@
 
 #define CPULESS_GRP_PATH	RESCTRL_PATH "/cpuless_test"
 #define CPULESS_GRP_SCHEMATA	CPULESS_GRP_PATH "/schemata"
+#define CPULESS_GRP_ASSIGN	CPULESS_GRP_PATH "/mbm_NODE_assignments"
+#define CPULESS_GRP_MON_DATA	CPULESS_GRP_PATH "/mon_data"
+
+/* The memory bandwidth event counted for a node. */
+#define MBM_NODE_EVENT		"mbm_total_bytes"
 
 /* Memory bandwidth percentage written to the domain under test. */
 #define CPULESS_TEST_BW		50
@@ -363,4 +368,265 @@ struct resctrl_test cpuless_schemata_test = {
 	.resource = "MB",
 	.feature_check = cpuless_feature_check,
 	.run_test = cpuless_schemata_run_test,
+};
+
+/* Read the counter assignment state of a node, 'e' or '_', in the test group. */
+static int read_node_assign(unsigned int nid, char *state)
+{
+	char val[8];
+	int ret;
+
+	ret = get_numa_domain_val(CPULESS_GRP_ASSIGN, MBM_NODE_EVENT, nid, val, sizeof(val));
+	if (ret)
+		return ret;
+
+	if (strcmp(val, "e") && strcmp(val, "_"))
+		return -EINVAL;
+
+	*state = val[0];
+
+	return 0;
+}
+
+/* Write the counter assignment state of a node, 'e' or '_', in the test group. */
+static int write_node_assign(unsigned int nid, char state)
+{
+	char assign[64];
+	int ret = 0;
+	int fd, len;
+
+	len = snprintf(assign, sizeof(assign), "%s:%u=%c\n", MBM_NODE_EVENT, nid, state);
+
+	fd = open(CPULESS_GRP_ASSIGN, O_WRONLY);
+	if (fd < 0)
+		return -errno;
+
+	if (write(fd, assign, len) < 0)
+		ret = -errno;
+	close(fd);
+
+	return ret;
+}
+
+/* Read what the counter of a node reports in the test group. */
+static int read_node_cntr(unsigned int nid, char *val, size_t len)
+{
+	char path[256];
+	int ret = 0;
+	FILE *fp;
+
+	snprintf(path, sizeof(path), "%s/%s%02u/%s", CPULESS_GRP_MON_DATA,
+		 MON_NODE_PREFIX, nid, MBM_NODE_EVENT);
+
+	fp = fopen(path, "r");
+	if (!fp)
+		return -errno;
+
+	if (!fgets(val, len, fp))
+		ret = -EIO;
+	else
+		val[strcspn(val, "\n")] = '\0';
+	fclose(fp);
+
+	return ret;
+}
+
+/*
+ * Check every domain of the test group after the counter assignment state of
+ * @nid was set to @state. Only @nid may have changed. The counter of each
+ * domain must report what the state of that domain says: "Unassigned" when
+ * it is not assigned, and never "Unassigned" when it is. "Error" means the
+ * counter could not be read on a CPU of its domain.
+ *
+ * Return: Number of failed checks.
+ */
+static int check_node_assign(unsigned int nid, char state, const struct node_set *mon,
+			     const char *init_state)
+{
+	char expected, cur, val[32];
+	unsigned int id;
+	int fail = 0;
+	int ret;
+
+	for (id = 0; id < MAX_NODES; id++) {
+		if (!mon->has[id])
+			continue;
+
+		expected = id == nid ? state : init_state[id];
+
+		ret = read_node_assign(id, &cur);
+		if (ret) {
+			ksft_print_msg("Failed to read the state of node %u: %s\n",
+				       id, strerror(-ret));
+			fail++;
+			continue;
+		}
+
+		if (cur != expected) {
+			ksft_print_msg("CPU-less node %u set to '%c': node %u is '%c', not '%c'\n",
+				       nid, state, id, cur, expected);
+			fail++;
+			continue;
+		}
+
+		ret = read_node_cntr(id, val, sizeof(val));
+		if (ret) {
+			ksft_print_msg("Failed to read the counter of node %u: %s\n",
+				       id, strerror(-ret));
+			fail++;
+			continue;
+		}
+
+		if ((expected == '_') != !strcmp(val, "Unassigned") || !strcmp(val, "Error")) {
+			ksft_print_msg("CPU-less node %u set to '%c': node %u is '%c', reads %s\n",
+				       nid, state, id, cur, val);
+			fail++;
+		}
+	}
+
+	return fail;
+}
+
+/*
+ * Flip the counter assignment state of one CPU-less node and flip it back.
+ * Check after each step that it changed that node and no other domain.
+ */
+static int cpuless_node_assign(unsigned int nid, const struct node_set *mon,
+			       const char *init_state)
+{
+	char state = init_state[nid] == 'e' ? '_' : 'e';
+	int fail = 0;
+	int ret;
+
+	ret = write_node_assign(nid, state);
+	if (ret) {
+		ksft_print_msg("Failed to set CPU-less node %u to '%c': %s\n",
+			       nid, state, strerror(-ret));
+		return ret;
+	}
+
+	fail += check_node_assign(nid, state, mon, init_state);
+
+	ret = write_node_assign(nid, init_state[nid]);
+	if (ret) {
+		ksft_print_msg("Failed to restore CPU-less node %u: %s\n", nid, strerror(-ret));
+		return ret;
+	}
+
+	fail += check_node_assign(nid, init_state[nid], mon, init_state);
+
+	ksft_print_msg("%s Check counter assignment of CPU-less node %u changes no other domain\n",
+		       fail ? "Fail:" : "Pass:", nid);
+
+	return fail ? 1 : 0;
+}
+
+/*
+ * A CPU-less node without a domain has no counter to assign, so assigning one
+ * must be rejected.
+ */
+static int cpuless_node_assign_rejected(unsigned int nid)
+{
+	int ret;
+
+	ret = write_node_assign(nid, 'e');
+	if (ret != -EINVAL) {
+		ksft_print_msg("Fail: Check CPU-less node %u without a domain rejects a counter\n",
+			       nid);
+		ksft_print_msg("Expected EINVAL, got %s\n", ret ? strerror(-ret) : "success");
+		return 1;
+	}
+
+	ksft_print_msg("Pass: Check CPU-less node %u without a domain rejects a counter\n", nid);
+
+	return 0;
+}
+
+static bool cpuless_assign_feature_check(const struct resctrl_test *test)
+{
+	struct node_set mon;
+
+	if (!cpuless_feature_check(test))
+		return false;
+
+	if (get_numa_domain_ids(MBM_NODE_ASSIGN_PATH, MBM_NODE_EVENT, &mon)) {
+		ksft_print_msg("No assignable counters for node scoped monitoring\n");
+		return false;
+	}
+
+	return true;
+}
+
+/*
+ * Counters are assigned per domain. All CPU-less nodes borrow the same CPUs,
+ * so their domains cannot be told apart by CPU: assigning or unassigning the
+ * counter of one CPU-less node must not change any other domain, and an
+ * assigned counter must be readable through the borrowed CPUs.
+ *
+ * A CPU-less node without a domain must not accept a counter.
+ */
+static int cpuless_assign_run_test(const struct resctrl_test *test,
+				   const struct user_params *uparams)
+{
+	struct node_set cpuless, mon;
+	char *init_state;
+	unsigned int nid;
+	int fail = 0;
+	int ret;
+
+	ret = get_cpuless_nodes(&cpuless);
+	if (ret)
+		return ret;
+
+	init_state = calloc(MAX_NODES, sizeof(*init_state));
+	if (!init_state)
+		return -ENOMEM;
+
+	if (mkdir(CPULESS_GRP_PATH, 0755)) {
+		ret = -errno;
+		ksft_print_msg("Failed to create the test group: %s\n", strerror(-ret));
+		goto out_free;
+	}
+
+	ret = get_numa_domain_ids(CPULESS_GRP_ASSIGN, MBM_NODE_EVENT, &mon);
+	if (ret)
+		goto out_rmdir;
+
+	for (nid = 0; nid < MAX_NODES; nid++) {
+		if (!mon.has[nid])
+			continue;
+
+		ret = read_node_assign(nid, &init_state[nid]);
+		if (ret)
+			goto out_rmdir;
+	}
+
+	for (nid = 0; nid < MAX_NODES; nid++) {
+		if (!cpuless.has[nid])
+			continue;
+
+		if (mon.has[nid])
+			ret = cpuless_node_assign(nid, &mon, init_state);
+		else
+			ret = cpuless_node_assign_rejected(nid);
+		if (ret)
+			fail++;
+	}
+
+	ret = fail ? 1 : 0;
+
+out_rmdir:
+	rmdir(CPULESS_GRP_PATH);
+out_free:
+	free(init_state);
+
+	return ret;
+}
+
+struct resctrl_test cpuless_assign_test = {
+	.name = "CPULESS_ASSIGN",
+	.group = "CPULESS",
+	.resource = "MB",
+	.feature_check = cpuless_assign_feature_check,
+	.run_test = cpuless_assign_run_test,
 };

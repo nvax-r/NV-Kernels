@@ -282,5 +282,6 @@ extern struct resctrl_test l3_noncont_cat_test;
 extern struct resctrl_test l2_noncont_cat_test;
 extern struct resctrl_test cpuless_domain_test;
 extern struct resctrl_test cpuless_schemata_test;
+extern struct resctrl_test cpuless_assign_test;
 
 #endif /* RESCTRL_H */
